@@ -25,10 +25,11 @@ def run_pipeline_if_needed():
     if not os.path.exists(os.path.join(GOLD, "gold_obt.parquet")):
         with st.spinner("First run — generating data and building pipeline... (takes ~30 seconds)"):
             sys.path.insert(0, os.path.join(ROOT, "pipeline"))
-            from generate_data import *      # noqa
-            from bronze_layer  import ingest_bronze
-            from silver_layer  import run_silver
-            from gold_layer    import run_gold
+            import generate_data
+            generate_data.generate_all()
+            from bronze_layer import ingest_bronze
+            from silver_layer import run_silver
+            from gold_layer   import run_gold
             ingest_bronze()
             run_silver()
             run_gold()
