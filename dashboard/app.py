@@ -1,19 +1,13 @@
 """
 app.py - FleetPulse Streamlit Dashboard
-Run:  streamlit run dashboard/app.py
-
-5 Pages:
-  1. Fleet Overview
-  2. Fuel Anomalies
-  3. Vehicle Health (MRI)
-  4. Cost Intelligence
-  5. Driver Scorecard
+Run:  python -m streamlit run dashboard/app.py
 """
 
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 import os
+import sys
 
 ROOT   = os.path.join(os.path.dirname(__file__), "..")
 GOLD   = os.path.join(ROOT, "data", "gold")
@@ -26,11 +20,31 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# ── Auto-run pipeline if gold data is missing ─────────────────────────────────
+def run_pipeline_if_needed():
+    if not os.path.exists(os.path.join(GOLD, "gold_obt.parquet")):
+        with st.spinner("First run — generating data and building pipeline... (takes ~30 seconds)"):
+            sys.path.insert(0, os.path.join(ROOT, "pipeline"))
+            from generate_data import *      # noqa
+            from bronze_layer  import ingest_bronze
+            from silver_layer  import run_silver
+            from gold_layer    import run_gold
+            ingest_bronze()
+            run_silver()
+            run_gold()
+        st.success("Pipeline complete! Loading dashboard...")
+        st.rerun()
+
+run_pipeline_if_needed()
+
+# ── Re-add generate_data for Streamlit Cloud (no Kaggle data available) ───────
+# generate_data.py is needed on cloud since raw CSVs are not in the repo
+
 @st.cache_data
 def load(name, folder=GOLD):
     path = os.path.join(folder, f"{name}.parquet")
     if not os.path.exists(path):
-        st.error(f"File not found: {path}\nRun:  python pipeline/run_pipeline.py")
+        st.error(f"Data file missing: {path}\nRun: python pipeline/run_pipeline.py")
         st.stop()
     return pd.read_parquet(path)
 
@@ -47,6 +61,10 @@ page = st.sidebar.radio("Navigate", [
 st.sidebar.markdown("---")
 st.sidebar.markdown("**Medallion Layers**")
 st.sidebar.markdown("🟫 Bronze  →  🥈 Silver  →  🥇 Gold")
+st.sidebar.markdown("---")
+st.sidebar.markdown("**Dataset**")
+st.sidebar.markdown("Kaggle: Logistics Operations DB")
+st.sidebar.markdown("3-Year Trucking Fleet 2022-2024")
 
 # ═══════════════════════════════════════════════════════════════════════════
 # PAGE 1 — Fleet Overview
@@ -63,21 +81,20 @@ if page == "🏠 Fleet Overview":
 
     obt["dispatch_date"] = pd.to_datetime(obt["dispatch_date"], errors="coerce")
 
-    # KPIs
-    total_trips   = len(obt)
-    total_trucks  = obt["truck_id"].nunique()
-    total_miles   = obt["actual_distance_miles"].sum()
-    high_risk     = (mri["risk_flag"] == "HIGH RISK / SERVICE REQUIRED").sum()
-    fuel_alerts   = len(anom) + len(low_mpg)
-    avg_cpm       = cpm["cost_per_mile"].mean()
+    total_trips  = len(obt)
+    total_trucks = obt["truck_id"].nunique()
+    total_miles  = obt["actual_distance_miles"].sum()
+    high_risk    = (mri["risk_flag"] == "HIGH RISK / SERVICE REQUIRED").sum()
+    fuel_alerts  = len(anom) + len(low_mpg)
+    avg_cpm      = cpm["cost_per_mile"].mean()
 
-    c1,c2,c3,c4,c5,c6 = st.columns(6)
-    c1.metric("Total Trips",          f"{total_trips:,}")
-    c2.metric("Trucks",               f"{total_trucks}")
-    c3.metric("Total Miles",          f"{total_miles:,.0f}")
-    c4.metric("🔴 High-Risk Trucks",  f"{high_risk}")
-    c5.metric("⛽ Fuel Alerts",       f"{fuel_alerts:,}")
-    c6.metric("Avg Cost/Mile",        f"${avg_cpm:.3f}")
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Total Trips",         f"{total_trips:,}")
+    c2.metric("Trucks",              f"{total_trucks}")
+    c3.metric("Total Miles",         f"{total_miles:,.0f}")
+    c4.metric("🔴 High-Risk Trucks", f"{high_risk}")
+    c5.metric("⛽ Fuel Alerts",      f"{fuel_alerts:,}")
+    c6.metric("Avg Cost/Mile",       f"${avg_cpm:.3f}")
 
     st.markdown("---")
     col1, col2 = st.columns(2)
@@ -94,7 +111,7 @@ if page == "🏠 Fleet Overview":
     with col2:
         st.subheader("Trip Status Breakdown")
         status = obt["trip_status"].value_counts().reset_index()
-        status.columns = ["status","count"]
+        status.columns = ["status", "count"]
         fig2 = px.pie(status, names="status", values="count",
                       color_discrete_sequence=px.colors.qualitative.Set2)
         fig2.update_layout(height=360)
@@ -106,10 +123,10 @@ if page == "🏠 Fleet Overview":
         dim_truck = load("dim_truck", SILVER)
         curr = dim_truck[dim_truck["is_current"] == 1]
         ts = curr["status"].value_counts().reset_index()
-        ts.columns = ["status","count"]
+        ts.columns = ["status", "count"]
         fig3 = px.bar(ts, x="status", y="count", color="status",
-                      color_discrete_map={"Active":"#2ca02c","Inactive":"#ff7f0e",
-                                          "Maintenance":"#d62728","Retired":"#7f7f7f"})
+                      color_discrete_map={"Active": "#2ca02c", "Inactive": "#ff7f0e",
+                                          "Maintenance": "#d62728", "Retired": "#7f7f7f"})
         st.plotly_chart(fig3, use_container_width=True)
 
     with col4:
@@ -131,7 +148,7 @@ elif page == "⛽ Fuel Anomalies":
     st.markdown("""
     **Business Rules (from problem statement):**
     - 🔴 Gallons pumped > 300 (exceeds physical dual-tank capacity) → **PILFERAGE ALERT**
-    - 🟡 Trip MPG < 5.2 → **LOW EFFICIENCY ALERT** *(problem statement rule — dataset min is 5.49, so trips below 6.0 MPG are flagged as operational warnings)*
+    - 🟡 Computed MPG < 5.2 → **LOW EFFICIENCY ALERT** *(dataset min is 5.49, operational warning at < 6.0)*
     - 🟠 Odometer reading < 0 → **NEGATIVE ODOMETER ALERT**
     """)
 
@@ -140,13 +157,13 @@ elif page == "⛽ Fuel Anomalies":
 
     pilferage  = (anom["alert_type"] == "OVERFILL_PILFERAGE").sum()
     low_mpg_ct = len(low_mpg)
-    est_loss   = anom[anom["alert_type"]=="OVERFILL_PILFERAGE"]["total_cost"].sum() if "total_cost" in anom.columns else 0
+    est_loss   = anom[anom["alert_type"] == "OVERFILL_PILFERAGE"]["total_cost"].sum() if "total_cost" in anom.columns else 0
 
-    c1,c2,c3,c4 = st.columns(4)
-    c1.metric("🚨 Pilferage Alerts",    f"{pilferage:,}")
-    c2.metric("📉 Low-MPG Trips",       f"{low_mpg_ct:,}")
-    c3.metric("Total Fuel Alerts",      f"{pilferage + low_mpg_ct:,}")
-    c4.metric("💸 Estimated Loss",      f"${est_loss:,.0f}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("🚨 Pilferage Alerts", f"{pilferage:,}")
+    c2.metric("📉 Low-MPG Trips",    f"{low_mpg_ct:,}")
+    c3.metric("Total Fuel Alerts",   f"{pilferage + low_mpg_ct:,}")
+    c4.metric("💸 Estimated Loss",   f"${est_loss:,.0f}")
 
     st.markdown("---")
     col1, col2 = st.columns(2)
@@ -154,12 +171,11 @@ elif page == "⛽ Fuel Anomalies":
     with col1:
         st.subheader("Fuel Alert Type Breakdown")
         alert_data = pd.DataFrame({
-            "Alert Type": ["Pilferage (gallons>300)", "Low MPG (<5.2)"],
+            "Alert Type": ["Pilferage (gallons>300)", "Low MPG (<6.0)"],
             "Count": [pilferage, low_mpg_ct]
         })
-        fig = px.bar(alert_data, x="Alert Type", y="Count",
-                     color="Alert Type",
-                     color_discrete_sequence=["#d62728","#ff7f0e"])
+        fig = px.bar(alert_data, x="Alert Type", y="Count", color="Alert Type",
+                     color_discrete_sequence=["#d62728", "#ff7f0e"])
         st.plotly_chart(fig, use_container_width=True)
 
     with col2:
@@ -167,7 +183,7 @@ elif page == "⛽ Fuel Anomalies":
         low_mpg["computed_mpg"] = pd.to_numeric(low_mpg["computed_mpg"], errors="coerce")
         fig2 = px.histogram(low_mpg, x="computed_mpg", nbins=40,
                             color_discrete_sequence=["#1f77b4"],
-                            title="Trips with MPG < 6.0 (operational warning)")
+                            title="Trips with computed MPG < 6.0")
         fig2.add_vline(x=5.2, line_dash="dash", line_color="red",
                        annotation_text="5.2 problem statement threshold")
         fig2.add_vline(x=6.0, line_dash="dot", line_color="orange",
@@ -176,8 +192,8 @@ elif page == "⛽ Fuel Anomalies":
 
     st.subheader("Top Trucks with Low-MPG Trips")
     top_trucks = (low_mpg.groupby("truck_id")
-                  .agg(low_mpg_trips=("trip_id","count"),
-                       avg_mpg=("computed_mpg","mean"))
+                  .agg(low_mpg_trips=("trip_id", "count"),
+                       avg_mpg=("computed_mpg", "mean"))
                   .reset_index()
                   .sort_values("low_mpg_trips", ascending=False)
                   .head(20))
@@ -188,8 +204,8 @@ elif page == "⛽ Fuel Anomalies":
 
     if len(anom) > 0:
         st.subheader("Pilferage Alert Records (sample)")
-        cols_show = [c for c in ["fuel_purchase_id","truck_id","driver_id",
-                                  "gallons","total_cost","alert_type"] if c in anom.columns]
+        cols_show = [c for c in ["fuel_purchase_id", "truck_id", "driver_id",
+                                  "gallons", "total_cost", "alert_type"] if c in anom.columns]
         st.dataframe(anom[cols_show].head(100), use_container_width=True)
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -207,12 +223,11 @@ elif page == "🔧 Vehicle Health (MRI)":
     **MRI >= 1.0 → 🔴 HIGH RISK / SERVICE REQUIRED — blocked from dispatch**
     """)
 
-    mri = load("gold_vehicle_health_mri")
-
+    mri  = load("gold_vehicle_health_mri")
     high = mri[mri["risk_flag"] == "HIGH RISK / SERVICE REQUIRED"]
     ok   = mri[mri["risk_flag"] == "OK"]
 
-    c1,c2,c3 = st.columns(3)
+    c1, c2, c3 = st.columns(3)
     c1.metric("🔴 High-Risk Trucks", f"{len(high)}")
     c2.metric("🟢 OK Trucks",        f"{len(ok)}")
     c3.metric("Avg MRI Score",       f"{mri['mri_score'].mean():.3f}")
@@ -224,34 +239,32 @@ elif page == "🔧 Vehicle Health (MRI)":
         st.subheader("MRI Score Distribution")
         fig = px.histogram(mri, x="mri_score", nbins=40, color="risk_flag",
                            color_discrete_map={
-                               "HIGH RISK / SERVICE REQUIRED":"#d62728",
-                               "OK":"#2ca02c"})
+                               "HIGH RISK / SERVICE REQUIRED": "#d62728",
+                               "OK": "#2ca02c"})
         fig.add_vline(x=1.0, line_dash="dash", line_color="orange",
                       annotation_text="Dispatch Block (1.0)")
         st.plotly_chart(fig, use_container_width=True)
 
     with col2:
         st.subheader("Risk by Truck Make")
-        risk_make = mri.groupby(["make","risk_flag"]).size().reset_index(name="count")
+        risk_make = mri.groupby(["make", "risk_flag"]).size().reset_index(name="count")
         fig2 = px.bar(risk_make, x="make", y="count", color="risk_flag",
                       color_discrete_map={
-                          "HIGH RISK / SERVICE REQUIRED":"#d62728",
-                          "OK":"#2ca02c"},
+                          "HIGH RISK / SERVICE REQUIRED": "#d62728",
+                          "OK": "#2ca02c"},
                       barmode="stack")
         st.plotly_chart(fig2, use_container_width=True)
 
     st.subheader("🔴 High-Risk Trucks — Dispatch Blocked")
-    display_cols = [c for c in ["truck_id","make","status","miles_since_last_pm",
-                                 "unsched_90d","idle_ratio","mri_score","risk_flag"]
+    display_cols = [c for c in ["truck_id", "make", "status", "miles_since_last_pm",
+                                 "unsched_90d", "idle_ratio", "mri_score", "risk_flag"]
                     if c in mri.columns]
-    st.dataframe(
-        high[display_cols].sort_values("mri_score", ascending=False),
-        use_container_width=True)
+    st.dataframe(high[display_cols].sort_values("mri_score", ascending=False),
+                 use_container_width=True)
 
     st.subheader("Full MRI Leaderboard")
-    st.dataframe(
-        mri[display_cols].sort_values("mri_score", ascending=False),
-        use_container_width=True)
+    st.dataframe(mri[display_cols].sort_values("mri_score", ascending=False),
+                 use_container_width=True)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # PAGE 4 — Cost Intelligence
@@ -265,7 +278,7 @@ elif page == "💰 Cost Intelligence":
 
     cpm_valid = cpm.dropna(subset=["cost_per_mile"])
 
-    c1,c2,c3,c4 = st.columns(4)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Avg Cost/Mile",    f"${cpm_valid['cost_per_mile'].mean():.3f}")
     c2.metric("Total Fuel Cost",  f"${cpm['total_fuel_cost'].sum():,.0f}")
     c3.metric("Total Maint Cost", f"${cpm['total_maint_cost'].sum():,.0f}")
@@ -284,16 +297,17 @@ elif page == "💰 Cost Intelligence":
         st.subheader("Fuel vs Maintenance Cost — Top 20 Trucks")
         top20 = cpm_valid.sort_values("total_cost", ascending=False).head(20)
         fig2 = px.bar(top20, x="truck_id",
-                      y=["total_fuel_cost","total_maint_cost"],
+                      y=["total_fuel_cost", "total_maint_cost"],
                       barmode="stack",
-                      labels={"value":"Cost ($)","variable":"Category"},
+                      labels={"value": "Cost ($)", "variable": "Category"},
                       color_discrete_map={
-                          "total_fuel_cost":"#1f77b4",
-                          "total_maint_cost":"#ff7f0e"})
+                          "total_fuel_cost": "#1f77b4",
+                          "total_maint_cost": "#ff7f0e"})
         st.plotly_chart(fig2, use_container_width=True)
 
     st.subheader("Top 15 Most Profitable Routes")
     route_disp = route.dropna(subset=["total_revenue"]).head(15)
+    route_disp = route_disp.copy()
     route_disp["lane"] = route_disp["origin_city"] + " -> " + route_disp["destination_city"]
     fig3 = px.bar(route_disp, x="lane", y="total_revenue",
                   color_discrete_sequence=["#2ca02c"])
@@ -317,11 +331,11 @@ elif page == "👤 Driver Scorecard":
 
     sc = load("gold_driver_scorecard")
 
-    c1,c2,c3,c4 = st.columns(4)
-    c1.metric("Total Drivers",     f"{len(sc)}")
-    c2.metric("Avg On-Time %",     f"{sc['avg_on_time_rate'].mean():.1f}%")
-    c3.metric("Avg MPG",           f"{sc['avg_mpg'].mean():.2f}")
-    c4.metric("Avg Efficiency",    f"{sc['efficiency_score'].mean():.1f}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Drivers",  f"{len(sc)}")
+    c2.metric("Avg On-Time %",  f"{sc['avg_on_time_rate'].mean():.1f}%")
+    c3.metric("Avg MPG",        f"{sc['avg_mpg'].mean():.2f}")
+    c4.metric("Avg Efficiency", f"{sc['efficiency_score'].mean():.1f}")
 
     st.markdown("---")
     col1, col2 = st.columns(2)
@@ -332,7 +346,7 @@ elif page == "👤 Driver Scorecard":
         fig = px.bar(top15, x="driver_id", y="efficiency_score",
                      color="efficiency_score",
                      color_continuous_scale="Greens",
-                     hover_data=["driver_name","avg_on_time_rate","avg_mpg"])
+                     hover_data=["driver_name", "avg_on_time_rate", "avg_mpg"])
         st.plotly_chart(fig, use_container_width=True)
 
     with col2:
@@ -340,7 +354,7 @@ elif page == "👤 Driver Scorecard":
         fig2 = px.scatter(sc, x="safety_score", y="avg_on_time_rate",
                           size="total_miles",
                           hover_name="driver_id",
-                          hover_data=["driver_name","avg_mpg"],
+                          hover_data=["driver_name", "avg_mpg"],
                           color="efficiency_score",
                           color_continuous_scale="RdYlGn")
         st.plotly_chart(fig2, use_container_width=True)
@@ -353,9 +367,8 @@ elif page == "👤 Driver Scorecard":
     st.plotly_chart(fig3, use_container_width=True)
 
     st.subheader("Full Driver Leaderboard")
-    display_cols = [c for c in ["driver_id","driver_name","total_trips","total_miles",
-                                 "avg_mpg","avg_on_time_rate","incident_count",
-                                 "safety_score","efficiency_score"] if c in sc.columns]
-    st.dataframe(
-        sc[display_cols].sort_values("efficiency_score", ascending=False),
-        use_container_width=True)
+    display_cols = [c for c in ["driver_id", "driver_name", "total_trips", "total_miles",
+                                 "avg_mpg", "avg_on_time_rate", "incident_count",
+                                 "safety_score", "efficiency_score"] if c in sc.columns]
+    st.dataframe(sc[display_cols].sort_values("efficiency_score", ascending=False),
+                 use_container_width=True)
